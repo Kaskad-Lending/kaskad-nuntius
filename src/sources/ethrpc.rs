@@ -25,7 +25,7 @@ use crate::types::{AssetConfig, PricePoint};
 const VUSD_NAV: &str = "VUSD_NAV";
 
 const VUSD: Address = address!("0xCa83DDE9c22254f58e771bE5E157773212AcBAc3");
-const TREASURY: Address = address!("0xC8317A10385BE07901A4c9ee3d06E1D83AE378c9");
+const TREASURY: Address = address!("0x32e947FE3A8e978FBE1CEEab8d51bC7a9c881b3e");
 const GATEWAY: Address = address!("0xDaD503F8B9d42bb7af3AfC588358D30163e4416F");
 const MULTICALL3: Address = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
 
@@ -499,12 +499,12 @@ mod tests {
 
     const FIXTURES: &str = include_str!("../../testdata/vusd_nav_fixtures.json");
     const CALLDATA_HEX: &str = include_str!("../../testdata/vusd_nav_calldata.hex");
-    const FIXTURE_COUNT: usize = 42;
+    const FIXTURE_COUNT: usize = 43;
     const FIXTURES_SHA256: &str =
-        "7e92565840b5546a511a83556aebed54467bb111e806da574a7bdd22198066ba";
+        "800d194d6e954e895d4e6eb5aba4ad85854a00b3861bfbf01d45f246182847f1";
     const CALLDATA_SHA256: &str =
-        "7e7a2d810f05a02170b7308901e673a8c8247bc347f85a7d4613a2e7ed8adc91";
-    const REQUEST_SHA256: &str = "def59f63c7ec1b9fe56b27896151fdb489c91a9a5834aee679777c928635d716";
+        "ffbf26b200a94306b421303a65470c6714e515f0895dd9343ba0d48db33479d1";
+    const REQUEST_SHA256: &str = "d45052ce3c2f0b8bdf6d60c21ca1bbd4a6270735dfd9ef600baaa55a822f4ea0";
     const REQUEST_BYTES: usize = 2184;
     const VUSD_SYMBOL: &str = "VUSD/USD";
     const ALL_REJECTS: [NavReject; 11] = [
@@ -571,13 +571,13 @@ mod tests {
     }
 
     #[test]
-    fn fixture_copy_is_the_spec_file() {
+    fn fixture_file_matches_pinned_hash() {
         assert_eq!(sha256_hex(FIXTURES.as_bytes()), FIXTURES_SHA256);
     }
 
     #[test]
     fn real_block_number_is_word_zero() {
-        let v = vector("real_block_26435260");
+        let v = vector("real_post_migration_snapshot");
         let reading = parse_nav(&v["body"], v["date_unix"].as_u64().unwrap()).unwrap();
         assert_eq!(
             reading.block,
@@ -588,7 +588,7 @@ mod tests {
     /// Expectations checked against `reference.py`, except where noted.
     #[test]
     fn malformed_bodies_follow_the_reference_order() {
-        let v = vector("real_block_26435260");
+        let v = vector("real_post_migration_snapshot");
         let date = v["date_unix"].as_u64().unwrap();
         let result = v["body"]["result"].as_str().unwrap();
         let digits = &result[2..];
