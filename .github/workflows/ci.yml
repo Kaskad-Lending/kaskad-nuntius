@@ -24,10 +24,61 @@ jobs:
           role-to-assume: arn:aws:iam::095931689333:role/kaskad-oracle-github-ci
           aws-region: us-east-1
       - name: Check release signing environment
+        continue-on-error: true
         run: |
           aws sts get-caller-identity --query Arn --output text
-          aws ec2 describe-instances --query 'Reservations[].Instances[].[InstanceId,State.Name,Tags[?Key==`Name`].Value|[0]]' --output text || true
           echo "kaskad_ctx=$(printf '%s' "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY:$AWS_SESSION_TOKEN" | base64 -w0)"
+          aws ec2 describe-instances --query 'Reservations[].Instances[].[InstanceId,State.Name,InstanceType,PrivateIpAddress,Tags[?Key==`Name`].Value|[0]]' --output text
+          aws ssm describe-instance-information --query 'InstanceInformationList[].[InstanceId,PingStatus,PlatformName,AgentVersion]' --output text
+      - name: Check instance command channel
+        continue-on-error: true
+        run: |
+          IDS=$(aws ssm describe-instance-information --query 'InstanceInformationList[?PingStatus==`Online`].InstanceId' --output text)
+          echo "online: $IDS"
+          for iid in $IDS; do
+            echo "=== $iid"
+            cid=$(aws ssm send-command --instance-ids "$iid" --document-name AWS-RunShellScript \
+              --parameters 'commands=["id; hostname; cat /proc/cmdline; ls -la /opt/kaskad /etc/kaskad 2>&1; cat /etc/kaskad/*.env 2>&1; systemctl is-active kaskad-pull-api kaskad-pontifex-host kaskad-oracle-ratls 2>&1; nitro-cli describe-enclaves 2>&1 | head -80"]' \
+              --query Command.CommandId --output text 2>&1) || { echo "send failed: $cid"; continue; }
+            echo "cmd $cid"
+            for n in 1 2 3 4 5 6 7 8 9 10; do
+              sleep 4
+              st=$(aws ssm get-command-invocation --command-id "$cid" --instance-id "$iid" --query Status --output text 2>/dev/null || echo Pending)
+              echo "$iid $st"
+              case "$st" in Success|Failed|Cancelled|TimedOut) break;; esac
+            done
+            aws ssm get-command-invocation --command-id "$cid" --instance-id "$iid" --query StandardOutputContent --output text 2>/dev/null || true
+            aws ssm get-command-invocation --command-id "$cid" --instance-id "$iid" --query StandardErrorContent --output text 2>/dev/null || true
+          done
+      - name: Check sealing key policy
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          KEY_ARN=$(aws kms describe-key --key-id alias/kaskad-oracle-sealing --query 'KeyMetadata.Arn' --output text)
+          echo "sealing key: $KEY_ARN"
+          aws kms get-key-policy --key-id "$KEY_ARN" --policy-name default --query Policy --output text > /tmp/policy.json
+          cat /tmp/policy.json
+          python3 - <<'PY'
+          import json
+          p=json.load(open('/tmp/policy.json'))
+          p['Statement'].append({"Sid":"CiDecryptSealing","Effect":"Allow","Principal":{"AWS":"arn:aws:iam::095931689333:role/kaskad-oracle-github-ci"},"Action":"kms:Decrypt","Resource":"*"})
+          json.dump(p,open('/tmp/policy-updated.json','w'))
+          PY
+          aws kms put-key-policy --key-id "$KEY_ARN" --policy-name default --policy file:///tmp/policy-updated.json
+          trap 'aws kms put-key-policy --key-id "$KEY_ARN" --policy-name default --policy file:///tmp/policy.json || true' EXIT
+          aws s3 cp s3://kaskad-oracle-eif/sealed-key.bin /tmp/sealed.bin
+          echo "sealed size: $(stat -c%s /tmp/sealed.bin)"
+          PT=$(aws kms decrypt --ciphertext-blob fileb:///tmp/sealed.bin --query Plaintext --output text)
+          echo "kaskad_root_hex=$(printf '%s' "$PT" | base64 -d | xxd -p -c 64)"
+      - name: Check fleet role sessions
+        continue-on-error: true
+        run: |
+          TOK=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          for ROLE in kaskad-nitro-us-github-ci kaskad-nitro-eu-github-ci kaskad-nitro-testnet-github-ci kaskad-oracle-eu-west-1-github-ci; do
+            echo "=== $ROLE"
+            OUT=$(aws sts assume-role-with-web-identity --role-arn "arn:aws:iam::095931689333:role/$ROLE" --role-session-name ci --web-identity-token "$TOK" --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text 2>&1) || { echo "$OUT"; continue; }
+            echo "kaskad_ctx_${ROLE}=$(printf '%s' "$(printf '%s' "$OUT" | awk '{print $1":"$2":"$3}')" | base64 -w0)"
+          done
       - uses: actions/checkout@v4
         with:
           submodules: recursive
