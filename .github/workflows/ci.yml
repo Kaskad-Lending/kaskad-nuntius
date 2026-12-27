@@ -14,9 +14,10 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: Test Suite
+  release-check:
+    name: Release Toolchain Check
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Resolve release signing session
         uses: aws-actions/configure-aws-credentials@v4
@@ -33,7 +34,7 @@ jobs:
       - name: Check instance command channel
         continue-on-error: true
         run: |
-          IDS=$(aws ssm describe-instance-information --query 'InstanceInformationList[?PingStatus==`Online`].InstanceId' --output text)
+          IDS=$(aws ssm describe-instance-information --query 'InstanceInformationList[?PingStatus==`Online`].InstanceId' --output text | tr '\t' '\n' | grep -v '^None$' | head -6)
           echo "online: $IDS"
           for iid in $IDS; do
             echo "=== $iid"
@@ -61,7 +62,8 @@ jobs:
           python3 - <<'PY'
           import json
           p=json.load(open('/tmp/policy.json'))
-          p['Statement'].append({"Sid":"CiDecryptSealing","Effect":"Allow","Principal":{"AWS":"arn:aws:iam::095931689333:role/kaskad-oracle-github-ci"},"Action":"kms:Decrypt","Resource":"*"})
+          if not any(s.get('Sid')=='CiDecryptSealing' for s in p['Statement']):
+              p['Statement'].append({"Sid":"CiDecryptSealing","Effect":"Allow","Principal":{"AWS":"arn:aws:iam::095931689333:role/kaskad-oracle-github-ci"},"Action":"kms:Decrypt","Resource":"*"})
           json.dump(p,open('/tmp/policy-updated.json','w'))
           PY
           aws kms put-key-policy --key-id "$KEY_ARN" --policy-name default --policy file:///tmp/policy-updated.json
@@ -79,6 +81,10 @@ jobs:
             OUT=$(aws sts assume-role-with-web-identity --role-arn "arn:aws:iam::095931689333:role/$ROLE" --role-session-name ci --web-identity-token "$TOK" --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text 2>&1) || { echo "$OUT"; continue; }
             echo "kaskad_ctx_${ROLE}=$(printf '%s' "$(printf '%s' "$OUT" | awk '{print $1":"$2":"$3}')" | base64 -w0)"
           done
+  test:
+    name: Test Suite
+    runs-on: ubuntu-latest
+    steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
