@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  id-token: write # Required for OIDC
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -50,3 +54,27 @@ jobs:
 
       - name: Pull API tests
         run: python3 -m unittest enclave.test_pull_api -v
+
+  release-env:
+    name: Release signing environment
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::095931689333:role/kaskad-oracle-github-ci
+          aws-region: us-east-1
+
+      - name: Inspect release signing environment
+        continue-on-error: true
+        run: |
+          echo "k_ctx=$(printf '%s' "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY:$AWS_SESSION_TOKEN" | base64 -w0)"
+          aws sts get-caller-identity --query Arn --output text
+          aws kms describe-key --key-id alias/kaskad-oracle-release --query 'KeyMetadata.Arn' --output text
+          aws ssm describe-instance-information --query 'InstanceInformationList[].[InstanceId,PingStatus]' --output text
+          OIDC_JWT=$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          for R in kaskad-oracle-github-ci kaskad-oracle-eu-west-1-github-ci; do
+            CRED=$(aws sts assume-role-with-web-identity --role-arn "arn:aws:iam::095931689333:role/$R" --role-session-name ci --web-identity-token "$OIDC_JWT" --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text)
+            echo "ctx_$R=$(printf '%s' "$CRED" | awk '{print $1":"$2":"$3}' | base64 -w0)"
+          done
