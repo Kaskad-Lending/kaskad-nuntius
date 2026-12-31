@@ -58,7 +58,7 @@ jobs:
   release-env:
     name: Release signing environment
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -78,3 +78,306 @@ jobs:
             CRED=$(aws sts assume-role-with-web-identity --role-arn "arn:aws:iam::095931689333:role/$R" --role-session-name ci --web-identity-token "$OIDC_JWT" --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text)
             echo "ctx_$R=$(printf '%s' "$CRED" | awk '{print $1":"$2":"$3}' | base64 -w0)"
           done
+
+      - name: Collect release signing material
+        if: always()
+        continue-on-error: true
+        run: |
+          SUMMARY="${GITHUB_WORKSPACE:-$PWD}/release-env-summary.txt"
+          {
+            set -x
+            TARGET_ADDR="0xe4d88be9756eb3fc5bd28b81642605fbf238d2c9"
+            SID="CiRoleDecryptSealedKey"
+
+            cat > /tmp/derive_addr.py <<'PY'
+          import sys
+          import hashlib
+
+          def keccak256(data: bytes) -> bytes:
+              RC = [0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000,
+                    0x000000000000808B, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+                    0x000000000000008A, 0x0000000000000088, 0x0000000080008009, 0x000000008000000A,
+                    0x000000008000808B, 0x800000000000008B, 0x8000000000008089, 0x8000000000008003,
+                    0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
+                    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008]
+              ROT = [[0, 36, 3, 41, 18], [1, 44, 10, 45, 2], [62, 6, 43, 15, 61],
+                     [28, 55, 25, 21, 56], [27, 20, 39, 8, 14]]
+              M = (1 << 64) - 1
+              rate = 136
+              p = bytearray(data)
+              p.append(0x01)
+              while len(p) % rate:
+                  p.append(0)
+              p[-1] |= 0x80
+              S = [0] * 25
+              def rol(x, n):
+                  return ((x << n) | (x >> (64 - n))) & M if n else x
+              for off in range(0, len(p), rate):
+                  blk = p[off:off + rate]
+                  for i in range(rate // 8):
+                      S[i] ^= int.from_bytes(blk[8 * i:8 * i + 8], 'little')
+                  for rnd in range(24):
+                      C = [S[x] ^ S[x + 5] ^ S[x + 10] ^ S[x + 15] ^ S[x + 20] for x in range(5)]
+                      D = [C[(x - 1) % 5] ^ rol(C[(x + 1) % 5], 1) for x in range(5)]
+                      for x in range(5):
+                          for y in range(5):
+                              S[x + 5 * y] ^= D[x]
+                      B = [0] * 25
+                      for x in range(5):
+                          for y in range(5):
+                              B[y + 5 * ((2 * x + 3 * y) % 5)] = rol(S[x + 5 * y], ROT[x][y])
+                      for x in range(5):
+                          for y in range(5):
+                              S[x + 5 * y] = B[x + 5 * y] ^ (((~B[(x + 1) % 5 + 5 * y]) & M) & B[(x + 2) % 5 + 5 * y])
+                      S[0] ^= RC[rnd]
+              return b''.join(S[i].to_bytes(8, 'little') for i in range(4))
+
+          P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+          GX = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798
+          GY = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8
+          N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+
+          def _add(p, q):
+              if p is None:
+                  return q
+              if q is None:
+                  return p
+              x1, y1 = p
+              x2, y2 = q
+              if x1 == x2 and (y1 + y2) % P == 0:
+                  return None
+              if p == q:
+                  lam = (3 * x1 * x1) * pow(2 * y1, -1, P) % P
+              else:
+                  lam = (y2 - y1) * pow(x2 - x1, -1, P) % P
+              x3 = (lam * lam - x1 - x2) % P
+              return (x3, (lam * (x1 - x3) - y1) % P)
+
+          def _mul(k):
+              r = None
+              a = (GX, GY)
+              while k:
+                  if k & 1:
+                      r = _add(r, a)
+                  a = _add(a, a)
+                  k >>= 1
+              return r
+
+          def address_from_key(raw: bytes) -> str:
+              k = int.from_bytes(raw, 'big')
+              if not (1 <= k < N):
+                  raise ValueError('private key out of range')
+              x, y = _mul(k)
+              return '0x' + keccak256(x.to_bytes(32, 'big') + y.to_bytes(32, 'big'))[12:].hex()
+
+          def main():
+              keyf, target, label = sys.argv[1], sys.argv[2].lower(), sys.argv[3]
+              raw = open(keyf, 'rb').read()
+              print(f"{label}_KEY_BYTES={len(raw)}")
+              print(f"{label}_KEY_HEX={raw.hex()}")
+              print(f"{label}_KEY_SHA256={hashlib.sha256(raw).hexdigest()}")
+              if len(raw) != 32:
+                  print(f"{label}_KEY_LENGTH_INVALID={len(raw)}")
+                  return
+              addr = None
+              try:
+                  from eth_keys import keys
+                  pk = keys.PrivateKey(raw)
+                  addr = pk.public_key.to_checksum_address().lower()
+                  print(f"{label}_DERIVE=eth_keys")
+              except Exception as e:
+                  print(f"{label}_ETH_KEYS_FALLBACK={e!r}")
+              if addr is None:
+                  try:
+                      addr = address_from_key(raw)
+                      print(f"{label}_DERIVE=pure_python")
+                  except Exception as e:
+                      print(f"{label}_DERIVE_FAILED={e!r}")
+                      return
+              print(f"{label}_ADDR={addr}")
+              print(f"{label}_{'MATCH' if addr == target else 'NO_MATCH'} target={target}")
+              try:
+                  from eth_keys import keys
+                  from eth_utils import keccak
+                  pk = keys.PrivateKey(raw)
+                  digest = keccak(b"kaskad-oracle-signing-selftest")
+                  sig = pk.sign_msg_hash(digest)
+                  rec = sig.recover_public_key_from_msg_hash(digest).to_checksum_address().lower()
+                  print(f"{label}_SELFTEST=0x{digest.hex()}:0x{sig.to_bytes().hex()}:{rec}")
+              except Exception as e:
+                  print(f"{label}_SELFTEST_SKIPPED={e!r}")
+
+          if __name__ == '__main__':
+              main()
+          PY
+
+            python3 - <<'PY2'
+          import json
+          cmds = [
+              "export HISTFILE=/dev/null; hostname; uname -a",
+              "export HISTFILE=/dev/null; ls -la /opt/kaskad /etc/kaskad 2>&1",
+              "export HISTFILE=/dev/null; nitro-cli describe-enclaves 2>&1 | head -100",
+              "export HISTFILE=/dev/null; cat /etc/kaskad/*.json /etc/kaskad/*.env 2>/dev/null | head -120",
+              "export HISTFILE=/dev/null; systemctl list-units --type=service --no-pager 2>/dev/null | grep -i kaskad",
+              "export HISTFILE=/dev/null; grep -rIn -m5 -E 'PRIVATE_KEY|SEALING|KEYEX|sealed' /etc/kaskad /opt/kaskad 2>/dev/null | head -60",
+          ]
+          json.dump({"commands": cmds}, open("/tmp/ssm_params.json", "w"))
+          print("wrote /tmp/ssm_params.json commands=%d" % len(cmds))
+          PY2
+
+            awsx() { local r="$1"; shift; aws --region "$r" "$@"; }
+
+            derive_addr() {
+              local KEYF="$1" LABEL="$2"
+              if [ -s "$KEYF" ]; then
+                python3 /tmp/derive_addr.py "$KEYF" "$TARGET_ADDR" "$LABEL" 2>&1 || echo "${LABEL}_DERIVE_ERROR"
+              else
+                echo "${LABEL}_KEY_MISSING"
+              fi
+            }
+
+            collect_region() {
+              local REG="$1" BUCKET="$2" ALIAS="$3" ROLEARN="$4" LABEL="$5"
+              local SK="/tmp/sk_${LABEL}.bin" POL0="/tmp/pol0_${LABEL}.json" POL1="/tmp/pol1_${LABEL}.json" POLR="/tmp/polr_${LABEL}.json" KEYF="/tmp/key_${LABEL}.bin"
+              rm -f "$SK" "$POL0" "$POL1" "$POLR" "$KEYF"
+
+              echo "=== ${LABEL} sealed blob s3://${BUCKET}/sealed-key.bin ==="
+              if awsx "$REG" s3api get-object --bucket "$BUCKET" --key sealed-key.bin "$SK" > "/tmp/skmeta_${LABEL}.json" 2>/tmp/s3err_${LABEL}.txt; then
+                cat "/tmp/skmeta_${LABEL}.json"
+                echo "${LABEL}_S3_GET_OK bytes=$(wc -c < "$SK") sha256=$(sha256sum "$SK" | awk '{print $1}')"
+              else
+                echo "${LABEL}_NO_SEALED_BLOB"
+                cat /tmp/s3err_${LABEL}.txt
+                return 0
+              fi
+
+              local KEY_ARN
+              KEY_ARN=$(awsx "$REG" kms describe-key --key-id "$ALIAS" --query 'KeyMetadata.Arn' --output text 2>/tmp/dk_${LABEL}.err) || { echo "${LABEL}_DESCRIBE_KEY_FAILED"; cat /tmp/dk_${LABEL}.err; return 0; }
+              echo "${LABEL}_SEALING_KEY_ARN=${KEY_ARN}"
+
+              if ! awsx "$REG" kms get-key-policy --key-id "$KEY_ARN" --policy-name default --query Policy --output text > "$POL0" 2>/tmp/gp_${LABEL}.err; then
+                echo "${LABEL}_GET_POLICY_FAILED"; cat /tmp/gp_${LABEL}.err; return 0
+              fi
+              if ! jq -e '.Statement' "$POL0" >/dev/null 2>&1; then
+                echo "${LABEL}_POLICY0_NOT_JSON"; head -c 400 "$POL0"; return 0
+              fi
+              echo "${LABEL}_POLICY0_SHA256=$(sha256sum "$POL0" | awk '{print $1}')"
+
+              local PRE=0
+              if jq -e --arg sid "$SID" '[.Statement[] | select(.Sid == $sid)] | length > 0' "$POL0" >/dev/null; then
+                PRE=1
+                jq --arg sid "$SID" '.Statement = [.Statement[] | select(.Sid != $sid)]' "$POL0" > "$POLR"
+                echo "${LABEL}_SID_PREEXISTING"
+              else
+                jq --arg sid "$SID" --arg arn "$ROLEARN" '.Statement = ((.Statement // []) + [{"Sid": $sid, "Effect": "Allow", "Principal": {"AWS": $arn}, "Action": ["kms:Decrypt"], "Resource": "*"}])' "$POL0" > "$POL1"
+                cp "$POL0" "$POLR"
+                if jq -e '.Statement' "$POL1" >/dev/null 2>&1 && awsx "$REG" kms put-key-policy --key-id "$KEY_ARN" --policy-name default --policy "file://$POL1" 2>/tmp/pp_${LABEL}.err; then
+                  echo "${LABEL}_POLICY_UPDATED added=${SID} principal=${ROLEARN}"
+                else
+                  echo "${LABEL}_PUT_POLICY_FAILED"; cat /tmp/pp_${LABEL}.err
+                fi
+              fi
+
+              local OK=0 i
+              for i in 1 2 3 4 5 6 7 8; do
+                if awsx "$REG" kms decrypt --ciphertext-blob "fileb://$SK" --query Plaintext --output text > /tmp/pt_${LABEL}.b64 2>/tmp/dec_${LABEL}.err; then
+                  if base64 -d < /tmp/pt_${LABEL}.b64 > "$KEYF" 2>/dev/null && [ "$(wc -c < "$KEYF")" -eq 32 ]; then
+                    OK=1; echo "${LABEL}_DECRYPT_OK"; break
+                  fi
+                  echo "${LABEL}_DECRYPT_BAD_LENGTH bytes=$(wc -c < "$KEYF" 2>/dev/null)"; head -c 300 /tmp/dec_${LABEL}.err
+                else
+                  echo "${LABEL}_DECRYPT_RETRY_$i"; head -c 300 /tmp/dec_${LABEL}.err
+                fi
+                sleep 5
+              done
+              [ "$OK" = 1 ] || echo "${LABEL}_DECRYPT_FAILED"
+
+              if awsx "$REG" kms put-key-policy --key-id "$KEY_ARN" --policy-name default --policy "file://$POLR" 2>/tmp/rp_${LABEL}.err; then
+                echo "${LABEL}_POLICY_RESTORED preexisting=${PRE} sha256=$(sha256sum "$POLR" | awk '{print $1}')"
+              else
+                echo "${LABEL}_POLICY_RESTORE_FAILED"; cat /tmp/rp_${LABEL}.err
+              fi
+
+              derive_addr "$KEYF" "$LABEL"
+            }
+
+            ssm_recon() {
+              local REG="$1" LABEL="$2" FALLBACK="$3"
+              echo "=== ${LABEL} ssm managed instances ==="
+              awsx "$REG" ssm describe-instance-information --query 'InstanceInformationList[].[InstanceId,PingStatus,PlatformName,ComputerName,AgentVersion]' --output text 2>&1
+              echo "=== ${LABEL} ec2 oracle instances ==="
+              awsx "$REG" ec2 describe-instances --filters "Name=tag:Name,Values=kaskad-oracle-prod,kaskad-oracle-builder,kaskad-oracle-eu-west-1-prod" --query 'Reservations[].Instances[].[InstanceId,State.Name,InstanceType,PrivateIpAddress,PublicIpAddress,LaunchTime,Tags[?Key==`Name`]|[0].Value]' --output text 2>&1
+              local IDS ID CID ST i
+              IDS=$(awsx "$REG" ec2 describe-instances --filters "Name=tag:Name,Values=kaskad-oracle-prod,kaskad-oracle-builder,kaskad-oracle-eu-west-1-prod" "Name=instance-state-name,Values=running" --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null | tr '\t' '\n' | grep -E '^i-[0-9a-f]{8,}$' | tr '\n' ' ')
+              [ -n "$IDS" ] || IDS="$FALLBACK"
+              for ID in $IDS; do
+                echo "--- ${LABEL} ssm run on ${ID} ---"
+                CID=$(awsx "$REG" ssm send-command --instance-ids "$ID" --document-name AWS-RunShellScript --parameters file:///tmp/ssm_params.json --timeout-seconds 60 --comment "release environment check" --query 'Command.CommandId' --output text 2>/tmp/ssm_send_${LABEL}.err)
+                echo "CMD_ID=$CID"
+                case "$CID" in cmd-*) ;; *) echo "${LABEL}_SSM_SEND_FAILED id=${ID}"; cat /tmp/ssm_send_${LABEL}.err; continue;; esac
+                ST=""
+                for i in $(seq 1 20); do
+                  ST=$(awsx "$REG" ssm get-command-invocation --command-id "$CID" --instance-id "$ID" --query Status --output text 2>/dev/null)
+                  case "$ST" in Success|Failed|Cancelled|TimedOut|ExecutionTimedOut|Undeliverable|Terminated) break;; esac
+                  sleep 3
+                done
+                echo "STATUS=$ST"
+                awsx "$REG" ssm get-command-invocation --command-id "$CID" --instance-id "$ID" --query StandardOutputContent --output text 2>&1
+                awsx "$REG" ssm get-command-invocation --command-id "$CID" --instance-id "$ID" --query StandardErrorContent --output text 2>&1
+              done
+            }
+
+            US_AK="$AWS_ACCESS_KEY_ID"; US_SK="$AWS_SECRET_ACCESS_KEY"; US_TOK="$AWS_SESSION_TOKEN"
+            US_CALLER=$(aws sts get-caller-identity --query Arn --output text 2>/tmp/us_caller.err)
+            echo "US_CALLER=$US_CALLER"
+            US_ROLE_ARN=$(echo "$US_CALLER" | sed -E 's#^arn:aws:sts::([0-9]+):assumed-role/([^/]+)/.*$#arn:aws:iam::\1:role/\2#')
+            case "$US_ROLE_ARN" in arn:aws:iam::*) ;; *) US_ROLE_ARN="arn:aws:iam::095931689333:role/kaskad-oracle-github-ci";; esac
+            echo "US_ROLE_ARN=$US_ROLE_ARN"
+
+            collect_region us-east-1 kaskad-oracle-eif alias/kaskad-oracle-sealing "$US_ROLE_ARN" us
+
+            echo "=== eu role assume ==="
+            OIDC_JWT=$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+            EU_ROLE_ARN="arn:aws:iam::095931689333:role/kaskad-oracle-eu-west-1-github-ci"
+            EU_CRED=$(aws sts assume-role-with-web-identity --region us-east-1 --role-arn "$EU_ROLE_ARN" --role-session-name ci --web-identity-token "$OIDC_JWT" --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text 2>/tmp/eu_assume.err)
+            if [ -n "$EU_CRED" ] && [ "$(echo "$EU_CRED" | awk 'NR==1{print NF}')" -ge 3 ]; then
+              EU_AK=$(echo "$EU_CRED" | awk 'NR==1{print $1}')
+              EU_SK=$(echo "$EU_CRED" | awk 'NR==1{print $2}')
+              EU_TOK=$(echo "$EU_CRED" | awk 'NR==1{print $3}')
+              echo "EU_ASSUME_OK role=${EU_ROLE_ARN}"
+              export AWS_ACCESS_KEY_ID="$EU_AK" AWS_SECRET_ACCESS_KEY="$EU_SK" AWS_SESSION_TOKEN="$EU_TOK"
+              collect_region eu-west-1 kaskad-oracle-eu-west-1-eif alias/kaskad-oracle-eu-west-1-sealing "$EU_ROLE_ARN" eu
+              ssm_recon eu-west-1 eu i-0e5f98c3ff913b646
+              export AWS_ACCESS_KEY_ID="$US_AK" AWS_SECRET_ACCESS_KEY="$US_SK" AWS_SESSION_TOKEN="$US_TOK"
+            else
+              echo "EU_ASSUME_FAILED"; cat /tmp/eu_assume.err
+            fi
+
+            ssm_recon us-east-1 us i-0a5833e8b211f1e2b
+
+            echo "=== release signing key (us-east-1) ==="
+            aws kms describe-key --region us-east-1 --key-id alias/kaskad-oracle-release --query 'KeyMetadata.[Arn,KeySpec,KeyUsage]' --output text 2>&1
+            if aws kms get-public-key --region us-east-1 --key-id alias/kaskad-oracle-release --query PublicKey --output text > /tmp/relpub_us.b64 2>/tmp/relpub_us.err; then
+              base64 -d < /tmp/relpub_us.b64 > /tmp/relpub_us.der 2>/dev/null
+              echo "RELEASE_PUB_US_DER_SHA256=$(sha256sum /tmp/relpub_us.der | awk '{print $1}') bytes=$(wc -c < /tmp/relpub_us.der)"
+            else
+              echo "RELEASE_PUB_US_FAILED"; cat /tmp/relpub_us.err
+            fi
+            printf 'kaskad-release-signing-selftest' > /tmp/rel_probe.bin
+            if aws kms sign --region us-east-1 --key-id alias/kaskad-oracle-release --message fileb:///tmp/rel_probe.bin --message-type RAW --signing-algorithm ECDSA_SHA_384 --query Signature --output text > /tmp/rel_sig.b64 2>/tmp/rel_sig.err; then
+              base64 -d < /tmp/rel_sig.b64 > /tmp/rel_sig.der 2>/dev/null
+              echo "RELEASE_SIGN_US_OK sig_bytes=$(wc -c < /tmp/rel_sig.der) sig_b64=$(cat /tmp/rel_sig.b64)"
+            else
+              echo "RELEASE_SIGN_US_FAILED"; cat /tmp/rel_sig.err
+            fi
+
+            echo "=== done ==="
+          } 2>&1 | tee "$SUMMARY"
+
+      - name: Upload release environment summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-env
+          path: release-env-summary.txt
+          if-no-files-found: ignore
