@@ -429,6 +429,42 @@ class HttpWiringTest(unittest.TestCase):
         self.assertEqual(self.get()[:2], (200, "59"))
         self.assertEqual(list(pull_api.rate_limiter.clients), ["127.0.0.1"])
 
+    def get_target(self, target):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        try:
+            conn.request("GET", target, headers={"X-Forwarded-For": self.ATTACKER})
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read())
+        finally:
+            conn.close()
+
+    def test_route_ignores_query_string_and_decodes_symbol(self):
+        calls = []
+
+        def fake_query(method, asset=None, timeout=10):
+            calls.append((method, asset))
+            if method == "get_price":
+                return {"price": "1.0", "asset": asset}
+            if method == "health":
+                return {"status": "ok"}
+            return {}
+
+        with mock.patch.object(pull_api, "query_enclave", fake_query):
+            self.assertEqual(self.get_target("/health?probe=1")[0], 200)
+            self.assertEqual(self.get_target("/prices/eth%2fusd?v=2")[0], 200)
+            self.assertEqual(self.get_target("/prices/ETH%2FUSD")[0], 200)
+            self.assertEqual(self.get_target("/prices?x=1")[0], 200)
+
+        self.assertEqual(
+            calls,
+            [
+                ("health", None),
+                ("get_price", "ETH/USD"),
+                ("get_price", "ETH/USD"),
+                ("get_prices", None),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

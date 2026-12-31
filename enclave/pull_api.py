@@ -27,6 +27,7 @@ import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from collections import OrderedDict
 from enum import Enum
+from urllib.parse import unquote
 
 # VSOCK constants
 AF_VSOCK = 40
@@ -296,16 +297,18 @@ class PullAPIHandler(BaseHTTPRequestHandler):
             })
             return
 
-        # Route
-        path = self.path.rstrip("/")
+        # Route. `self.path` is the raw request target: drop any query
+        # string before matching so `/health?probe=1` still routes.
+        path = self.path.split("?", 1)[0].rstrip("/")
 
         if path == "/prices":
             result = query_enclave("get_prices")
             self.send_json(200, result)
 
         elif path.startswith("/prices/"):
-            asset = path[len("/prices/"):]
-            asset = asset.replace("%2F", "/").upper()
+            # Percent-decode the symbol so both `ETH%2FUSD` and the
+            # lowercase `eth%2fusd` resolve to the same asset.
+            asset = unquote(path[len("/prices/"):]).upper()
             result = query_enclave("get_price", asset=asset)
             status = 200 if "error" not in result or result.get("price") else 404
             self.send_json(status, result)
